@@ -60,7 +60,19 @@ app.use((req, res, next) => {
   next();
 });
 app.use(helmet({ crossOriginResourcePolicy: false }));
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true }));
+const defaultBrowserOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:5174', 'http://127.0.0.1:5174', 'http://localhost:5175', 'http://127.0.0.1:5175'];
+const configuredBrowserOrigins = (process.env.CLIENT_ORIGIN || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const allowedOrigins = [...new Set([...defaultBrowserOrigins, ...configuredBrowserOrigins])];
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true,
+}));
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 app.use(morgan(':method :url :status :response-time ms'));
@@ -321,6 +333,80 @@ app.patch('/api/vehicles/:id/public-listing', permit('sales'), async (req, res, 
     await vehicle.save();
     await audit(Audit, req.user.id, 'PUBLIC_LISTING_UPDATE', 'Vehicle', vehicle.id, { status: input.status }, { dealership: req.tenantId });
     res.json(vehicle);
+  } catch (error) { next(error); }
+});
+app.get('/api/ecommerce-admin/listings', permit('sales'), async (req, res, next) => {
+  try {
+    const status = String(req.query.status || '').trim();
+    const filter = tenantFilter(req, {});
+    if (status) filter['publicListing.status'] = status;
+    const items = await Vehicle.find(filter).sort({ updatedAt: -1 }).limit(250).lean();
+    res.json({ items });
+  } catch (error) { next(error); }
+});
+app.post('/api/ecommerce-admin/listings', permit('sales'), async (req, res, next) => {
+  try {
+    const input = z.object({
+      registration: z.string().trim().min(2).max(40), make: z.string().trim().min(1).max(80), model: z.string().trim().min(1).max(80),
+      variant: z.string().trim().max(120).optional(), year: z.coerce.number().int().min(1900).max(2100).optional(),
+      odometer: z.coerce.number().min(0).optional(), fuelType: z.string().trim().max(40).optional(), transmission: z.string().trim().max(40).optional(),
+      price: z.coerce.number().positive(), summary: z.string().trim().max(1200).optional(),
+      images: z.array(z.object({ url: z.string().url(), alt: z.string().trim().max(180).optional() })).max(12).optional(),
+    }).parse(req.body);
+    const existing = await Vehicle.exists(tenantFilter(req, { registration: input.registration }));
+    if (existing) throw httpError(409, 'A vehicle with this registration already exists in this dealership');
+    const vehicle = await Vehicle.create({
+      dealership: req.tenantId, vehicleCode: id('ECOM'), registration: input.registration.toUpperCase(), make: input.make, model: input.model,
+      variant: input.variant, year: input.year, odometer: input.odometer, fuelType: input.fuelType, transmission: input.transmission,
+      lifecycle: 'Ready for Sale', publicListing: { status: 'Draft', price: input.price, summary: input.summary, images: input.images || [] },
+    });
+    await audit(Audit, req.user.id, 'ECOMMERCE_LISTING_CREATED', 'Vehicle', vehicle.id, { status: 'Draft' }, { dealership: req.tenantId });
+    res.status(201).json({ vehicle });
+  } catch (error) { next(error); }
+});
+app.patch('/api/ecommerce-admin/listings/:id', permit('sales'), async (req, res, next) => {
+  try {
+    const input = z.object({
+      registration: z.string().trim().min(2).max(40).optional(), make: z.string().trim().min(1).max(80).optional(), model: z.string().trim().min(1).max(80).optional(),
+      variant: z.string().trim().max(120).optional(), year: z.coerce.number().int().min(1900).max(2100).optional(), odometer: z.coerce.number().min(0).optional(),
+      fuelType: z.string().trim().max(40).optional(), transmission: z.string().trim().max(40).optional(), price: z.coerce.number().positive().optional(),
+      summary: z.string().trim().max(1200).optional(), images: z.array(z.object({ url: z.string().url(), alt: z.string().trim().max(180).optional() })).max(12).optional(),
+      status: z.enum(['Draft', 'Published', 'Paused', 'Reserved', 'Sold', 'Withdrawn']).optional(),
+    }).parse(req.body);
+    const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: req.params.id }));
+    if (!vehicle) throw httpError(404, 'Listing not found');
+    if (input.status === 'Published' && vehicle.lifecycle !== 'Ready for Sale') throw httpError(400, 'Only ready-for-sale vehicles can be published');
+    const nextPrice = input.price || vehicle.publicListing?.price;
+    if (input.status === 'Published' && !nextPrice) throw httpError(400, 'A listing price is required before publishing');
+    ['registration', 'make', 'model', 'variant', 'year', 'odometer', 'fuelType', 'transmission'].forEach((key) => {
+      if (input[key] !== undefined) vehicle[key] = key === 'registration' ? input[key].toUpperCase() : input[key];
+    });
+    vehicle.publicListing = {
+      ...(vehicle.publicListing?.toObject?.() || vehicle.publicListing || {}),
+      ...(input.price !== undefined ? { price: input.price } : {}), ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.images !== undefined ? { images: input.images } : {}), ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.status === 'Published' ? { publishedAt: new Date() } : {}),
+    };
+    await vehicle.save();
+    await audit(Audit, req.user.id, 'ECOMMERCE_LISTING_UPDATED', 'Vehicle', vehicle.id, { status: vehicle.publicListing.status }, { dealership: req.tenantId });
+    res.json({ vehicle });
+  } catch (error) { next(error); }
+});
+app.get('/api/ecommerce-admin/buyer-enquiries', permit('sales'), async (req, res, next) => {
+  try {
+    const items = await Enquiry.find(tenantFilter(req, { type: 'buyer' })).populate('vehicle person assignedTo').sort({ createdAt: -1 }).limit(250);
+    res.json({ items });
+  } catch (error) { next(error); }
+});
+app.patch('/api/ecommerce-admin/buyer-enquiries/:id', permit('sales'), async (req, res, next) => {
+  try {
+    const input = z.object({ status: z.enum(['Open', 'Contacted', 'On Hold', 'Rejected', 'Closed']).optional(), followUp: z.coerce.date().nullable().optional(), notes: z.string().max(2000).optional() }).parse(req.body);
+    const enquiry = await Enquiry.findOne(tenantFilter(req, { _id: req.params.id, type: 'buyer' }));
+    if (!enquiry) throw httpError(404, 'Buyer enquiry not found');
+    Object.assign(enquiry, input);
+    enquiry.history.push({ type: 'ecommerce admin update', message: input.status ? `Status changed to ${input.status}` : 'Buyer enquiry updated', actor: req.user.id });
+    await enquiry.save();
+    res.json({ enquiry });
   } catch (error) { next(error); }
 });
 app.get('/api/public-lead-settings', permit('settings'), async (req, res, next) => {

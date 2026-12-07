@@ -4,6 +4,7 @@ const enquirySchema = new mongoose.Schema(
     {
       dealership: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealership', index: true },
       enquiryCode: { type: String, unique: true },
+      publicTrackingTokenHash: { type: String, select: false },
       type: { type: String, enum: ['seller', 'buyer'], default: 'seller' },
       vehicle: { type: mongoose.Schema.Types.ObjectId, ref: 'Vehicle', required: true },
       person: { type: mongoose.Schema.Types.ObjectId, ref: 'Person', required: true },
@@ -42,6 +43,8 @@ const enquirySchema = new mongoose.Schema(
     },
     stamped
 );
+
+enquirySchema.index({ publicTrackingTokenHash: 1 }, { unique: true, sparse: true });
 
 enquirySchema.index(
   { 'publicSubmission.registration': 1 },

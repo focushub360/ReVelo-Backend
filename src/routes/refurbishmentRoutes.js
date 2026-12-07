@@ -5,6 +5,7 @@ import { QualityCheck } from '../models/qualityCheck.js';
 import { Inspection } from '../models/inspection.js';
 import { Acquisition } from '../models/acquisition.js';
 import { Vehicle } from '../models/vehicle.js';
+import { ParkingSlot } from '../models/parkingSlot.js';
 import { permit } from '../middleware/permit.js';
 import { id, httpError } from '../utils/core.js';
 import { paginatedQuery } from '../utils/pagination.js';
@@ -147,6 +148,56 @@ router.post('/work-orders/:id/expenses', permit('workorders:manage_assigned'), a
     });
     await workOrder.save();
     res.status(201).json(workOrder);
+  } catch (error) {
+    next(error);
+  }
+});
+router.post('/work-orders/:id/manager-handover', permit('workorders:manage_assigned'), async (req, res, next) => {
+  try {
+    const { phase } = z.object({ phase: z.enum(['allocated', 'quality-passed']) }).parse(req.body);
+    const workOrder = await WorkOrder.findOne(tenantFilter(req, { _id: req.params.id, status: 'Completed' }));
+    if (!workOrder) throw httpError(404, 'Completed work order not found');
+    const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: workOrder.vehicle }));
+    if (!vehicle) throw httpError(404, 'Work-order vehicle not found');
+    const sellingSlot = await ParkingSlot.findOne(tenantFilter(req, {
+      _id: vehicle.currentLocation,
+      activeVehicle: vehicle.id,
+      status: 'Occupied',
+      type: 'selling',
+      parkingLot: { $exists: true },
+      'layout.x': { $exists: true },
+    }));
+    if (!sellingSlot) throw httpError(409, 'Move the vehicle to an occupied drawn Selling plot before completing this handover');
+
+    if (phase === 'allocated') {
+      workOrder.managerHandover = {
+        ...(workOrder.managerHandover?.toObject?.() || workOrder.managerHandover || {}),
+        sellingSlot: sellingSlot.id,
+        allocatedAt: new Date(),
+        allocatedBy: req.user.id,
+        qualityStatus: workOrder.managerHandover?.qualityStatus || 'Pending',
+      };
+    } else {
+      const qualityCheck = await QualityCheck.findOne(tenantFilter(req, { vehicle: vehicle.id, status: 'Pass' })).sort({ reviewedAt: -1, updatedAt: -1 });
+      if (!qualityCheck) throw httpError(409, 'Pass final quality control before completing the handover');
+      workOrder.managerHandover = {
+        ...(workOrder.managerHandover?.toObject?.() || workOrder.managerHandover || {}),
+        sellingSlot: sellingSlot.id,
+        allocatedAt: workOrder.managerHandover?.allocatedAt || new Date(),
+        allocatedBy: workOrder.managerHandover?.allocatedBy || req.user.id,
+        qualityStatus: 'Passed',
+        qualityCheck: qualityCheck.id,
+        qualityPassedAt: new Date(),
+        qualityPassedBy: req.user.id,
+      };
+    }
+    workOrder.history.push({
+      type: 'manager-handover',
+      message: phase === 'allocated' ? `Vehicle allocated to Selling plot ${sellingSlot.code}` : 'Manager handover and final quality control completed',
+      actor: req.user.id,
+    });
+    await workOrder.save();
+    res.json(workOrder);
   } catch (error) {
     next(error);
   }

@@ -21,6 +21,7 @@ export const Vehicle = mongoose.model(
         status: { type: String, enum: ['Draft', 'Published', 'Paused', 'Reserved', 'Sold', 'Withdrawn'], default: 'Draft', index: true },
         price: Number,
         summary: { type: String, maxlength: 1200 },
+        images: [{ url: String, alt: { type: String, maxlength: 180 } }],
         publishedAt: Date,
       },
       lifecycle: { type: String, default: 'Enquiry Created', index: true },

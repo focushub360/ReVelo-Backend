@@ -49,6 +49,15 @@ export const WorkOrder = mongoose.model(
       notes: String,
       evidence: [String],
       reinspectionRequired: { type: Boolean, default: false },
+      managerHandover: {
+        sellingSlot: { type: mongoose.Schema.Types.ObjectId, ref: 'ParkingSlot' },
+        allocatedAt: Date,
+        allocatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        qualityStatus: { type: String, enum: ['Pending', 'Passed'] },
+        qualityCheck: { type: mongoose.Schema.Types.ObjectId, ref: 'QualityCheck' },
+        qualityPassedAt: Date,
+        qualityPassedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      },
       scopeChanges: [
         {
           reason: String,

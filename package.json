@@ -6,7 +6,9 @@
     "dev": "node --watch server.js",
     "start": "node server.js",
     "test": "node --test",
-    "seed": "node src/scripts/seed.js"
+    "seed": "node src/scripts/seed.js",
+    "seed:local-demo": "node src/scripts/seed-local-demo.js",
+    "create-super-admin": "node src/scripts/create-super-admin.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

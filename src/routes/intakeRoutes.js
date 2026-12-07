@@ -97,8 +97,15 @@ router.post('/intake-appointments/:id/complete', permit('parking:move'), async (
     if (input.roadTest.endMileage < input.roadTest.startMileage) throw httpError(400, 'Road-test end mileage cannot be lower than start mileage');
     const appointment = await Appointment.findOne(tenantFilter(req, { _id: req.params.id, type: 'Inspection', status: 'Confirmed' }));
     if (!appointment) throw httpError(404, 'Confirmed physical-intake appointment not found');
-    const slot = await ParkingSlot.findOne(tenantFilter(req, { _id: input.parkingSlot, enabled: true, type: 'parking', status: { $in: ['Available', 'Reserved'] } }));
-    if (!slot) throw httpError(409, 'Choose an available parking slot released for vehicle intake');
+    const slot = await ParkingSlot.findOne(tenantFilter(req, {
+      _id: input.parkingSlot,
+      enabled: true,
+      type: 'parking',
+      status: { $in: ['Available', 'Reserved'] },
+      parkingLot: { $exists: true },
+      'layout.x': { $exists: true },
+    }));
+    if (!slot) throw httpError(409, 'Choose an available drawn parking plot released for vehicle intake');
     const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: appointment.vehicle }));
     if (!vehicle || vehicle.currentLocation) throw httpError(409, 'Vehicle already has an active parking location');
     slot.status = 'Occupied'; slot.activeVehicle = vehicle.id; slot.occupiedAt = new Date(); slot.reservationVehicle = undefined; slot.reservedUntil = undefined; await slot.save();
@@ -112,6 +119,10 @@ router.post('/intake-appointments/:id/complete', permit('parking:move'), async (
 
 router.post('/vehicle-intakes/:id/handoff-to-technician', permit('inspections:assign'), async (req, res, next) => {
   try {
+    const { inspectionSlot: inspectionSlotId } = z.object({
+      inspectionSlot: z.string(),
+      physicalConfirmation: z.literal(true),
+    }).parse(req.body);
     const intake = await VehicleIntake.findOne(tenantFilter(req, { _id: req.params.id, status: 'Completed' }));
     if (!intake) throw httpError(404, 'Completed physical intake not found');
     const existing = await Inspection.findOne(tenantFilter(req, { vehicle: intake.vehicle, kind: 'mechanical', parentReport: { $exists: true } }));
@@ -121,10 +132,17 @@ router.post('/vehicle-intakes/:id/handoff-to-technician', permit('inspections:as
     if (!technician) throw httpError(400, 'Add an active Senior Technician before handoff');
     const [sourceSlot, inspectionSlot] = await Promise.all([
       ParkingSlot.findOne(tenantFilter(req, { _id: intake.parkingSlot, activeVehicle: intake.vehicle, status: 'Occupied' })),
-      ParkingSlot.findOne(tenantFilter(req, { type: 'inspection', enabled: true, status: 'Available' })).sort({ code: 1 }),
+      ParkingSlot.findOne(tenantFilter(req, {
+        _id: inspectionSlotId,
+        type: 'inspection',
+        enabled: true,
+        status: 'Available',
+        parkingLot: { $exists: true },
+        'layout.x': { $exists: true },
+      })),
     ]);
     if (!sourceSlot) throw httpError(409, 'The intake parking slot is no longer occupied by this vehicle');
-    if (!inspectionSlot) throw httpError(409, 'No released inspection slot is available. A technician must release an inspection slot first.');
+    if (!inspectionSlot) throw httpError(409, 'Choose an available drawn inspection plot. A technician must release one first.');
     sourceSlot.status = 'Available'; sourceSlot.activeVehicle = undefined; sourceSlot.occupiedAt = undefined;
     inspectionSlot.status = 'Occupied'; inspectionSlot.activeVehicle = intake.vehicle; inspectionSlot.occupiedAt = new Date();
     await Promise.all([sourceSlot.save(), inspectionSlot.save()]);

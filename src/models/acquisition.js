@@ -53,6 +53,14 @@ export const Acquisition = mongoose.model(
       agreedPrice: Number,
       purchaseDate: Date,
       purchaseReference: { type: String, unique: true, sparse: true },
+      pricing: {
+        targetMargin: { type: Number, min: 0 },
+        marketAdjustment: { type: Number, default: 0 },
+        finalListingPrice: { type: Number, min: 0 },
+        minimumNegotiablePrice: { type: Number, min: 0 },
+        finalisedAt: Date,
+        finalisedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      },
       handover: {
         completed: Boolean,
         notes: String,

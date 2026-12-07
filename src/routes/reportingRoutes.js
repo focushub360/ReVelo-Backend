@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { Vehicle } from '../models/vehicle.js';
 import { Enquiry } from '../models/enquiry.js';
 import { Document } from '../models/document.js';
@@ -10,6 +11,10 @@ import { WorkOrder } from '../models/workOrder.js';
 import { QualityCheck } from '../models/qualityCheck.js';
 import { Sale } from '../models/sale.js';
 import { ParkingSlot } from '../models/parkingSlot.js';
+import { DealerApplication } from '../models/dealerApplication.js';
+import { Dealership } from '../models/dealership.js';
+import { User } from '../models/user.js';
+import { VehicleIntake } from '../models/vehicleIntake.js';
 import { permit } from '../middleware/permit.js';
 import { httpError } from '../utils/core.js';
 import { tenantFilter } from '../middleware/tenant.js';
@@ -20,6 +25,144 @@ const csvValue = (value) => {
     .replace(/^[=+\-@]/, "'$&");
   return `"${safe}"`;
 };
+const groupCountsByDealership = async (Model, filter, field, missingValue = 'Unknown') => {
+  const rows = await Model.aggregate([
+    { $match: filter },
+    { $group: { _id: { dealership: '$dealership', value: `$${field}` }, count: { $sum: 1 } } },
+    { $group: { _id: '$_id.dealership', counts: { $push: { value: '$_id.value', count: '$count' } } } },
+  ]);
+  return new Map(rows.filter((row) => row._id).map((row) => [
+    String(row._id),
+    Object.fromEntries(row.counts.map(({ value, count }) => [value || missingValue, count])),
+  ]));
+};
+
+router.get('/dealers/overview', permit('reports'), async (req, res, next) => {
+  try {
+    if (req.user.role !== 'Super Admin') throw httpError(403, 'Only platform administrators can view cross-dealership reports');
+    const { from, to } = z.object({
+      from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    }).parse(req.query);
+    if ([from, to].filter(Boolean).some((value) => {
+      const date = new Date(`${value}T00:00:00.000Z`);
+      return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value;
+    })) throw httpError(400, 'Enter valid From and To dates');
+    const fromDate = from ? new Date(`${from}T00:00:00.000Z`) : undefined;
+    const toDate = to ? new Date(`${to}T23:59:59.999Z`) : undefined;
+    if (fromDate && toDate && fromDate > toDate) throw httpError(400, 'From date must be on or before the To date');
+    const createdRange = fromDate || toDate
+      ? { createdAt: { ...(fromDate ? { $gte: fromDate } : {}), ...(toDate ? { $lte: toDate } : {}) } }
+      : {};
+    const submittedRange = fromDate || toDate
+      ? { submittedAt: { ...(fromDate ? { $gte: fromDate } : {}), ...(toDate ? { $lte: toDate } : {}) } }
+      : {};
+    const [
+      dealerships,
+      employeeRows,
+      sellerFormStatuses,
+      proofStatuses,
+      lifecycleStages,
+      listingStatuses,
+      documentStatuses,
+      intakeStatuses,
+      inspectionStatuses,
+      acquisitionStatuses,
+      applicationRows,
+    ] = await Promise.all([
+      Dealership.find().sort({ name: 1 }).lean(),
+      User.aggregate([
+        { $match: { active: true, role: { $in: ['Dealer Admin', 'Technician & Service Advisor'] }, dealership: { $exists: true, $ne: null } } },
+        {
+          $group: {
+            _id: '$dealership',
+            count: { $sum: 1 },
+            pendingActivations: { $sum: { $cond: ['$passwordChangeRequired', 1, 0] } },
+          },
+        },
+      ]),
+      groupCountsByDealership(Enquiry, { type: 'seller', source: 'Public sell-your-car form', ...createdRange }, 'status'),
+      groupCountsByDealership(Enquiry, { type: 'seller', source: 'Public sell-your-car form', ...createdRange }, 'publicSubmission.proofStatus'),
+      groupCountsByDealership(Vehicle, createdRange, 'lifecycle'),
+      groupCountsByDealership(Vehicle, createdRange, 'publicListing.status', 'Not Listed'),
+      groupCountsByDealership(Document, submittedRange, 'status'),
+      groupCountsByDealership(VehicleIntake, createdRange, 'status'),
+      groupCountsByDealership(Inspection, createdRange, 'status'),
+      groupCountsByDealership(Acquisition, createdRange, 'status'),
+      DealerApplication.aggregate([
+        { $match: createdRange },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const employeeCounts = new Map(employeeRows.map((row) => [
+      String(row._id),
+      { total: row.count, pendingActivations: row.pendingActivations },
+    ]));
+    const dealerReports = dealerships.map((dealer) => {
+      const id = String(dealer._id);
+      const sellerForms = sellerFormStatuses.get(id) || {};
+      const listings = listingStatuses.get(id) || {};
+      const stages = lifecycleStages.get(id) || {};
+      const docs = documentStatuses.get(id) || {};
+      const intakes = intakeStatuses.get(id) || {};
+      const inspections = inspectionStatuses.get(id) || {};
+      const acquisitions = acquisitionStatuses.get(id) || {};
+      const employeeData = employeeCounts.get(id) || { total: 0, pendingActivations: 0 };
+      const total = (counts) => Object.values(counts).reduce((sum, count) => sum + count, 0);
+      return {
+        id,
+        name: dealer.name,
+        code: dealer.code,
+        city: dealer.address?.city || '',
+        state: dealer.address?.state || '',
+        country: dealer.address?.country || '',
+        status: dealer.active ? dealer.onboardingStatus || 'Draft' : 'Suspended',
+        active: dealer.active,
+        plan: dealer.subscription?.plan || 'Starter',
+        employees: employeeData.total,
+        pendingEmployeeActivations: employeeData.pendingActivations,
+        sellerForms: {
+          total: total(sellerForms),
+          statuses: sellerForms,
+          proofStatuses: proofStatuses.get(id) || {},
+        },
+        vehicles: {
+          total: total(stages),
+          stages,
+          listingStatuses: listings,
+          published: listings.Published || 0,
+        },
+        verification: {
+          documents: docs,
+          intakes,
+          inspections,
+        },
+        rejected: {
+          sellerForms: sellerForms.Rejected || 0,
+          documents: docs.Rejected || 0,
+          intakes: intakes.Rejected || 0,
+          acquisitions: acquisitions.Rejected || 0,
+        },
+        acquisitions,
+      };
+    });
+    const applicationStatuses = Object.fromEntries(applicationRows.map(({ _id, count }) => [_id || 'Unknown', count]));
+    const applicationStatusNames = ['Submitted', 'In Review', 'Approved', 'Declined'];
+    const applications = {
+      total: applicationRows.reduce((sum, row) => sum + row.count, 0),
+      statuses: Object.fromEntries(applicationStatusNames.map((status) => [status, applicationStatuses[status] || 0])),
+    };
+    res.json({
+      dateRange: { from: from || null, to: to || null },
+      applications,
+      dealers: dealerReports,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/vehicles/:id/history', permit('vehicles'), async (req, res, next) => {
   try {
     const scope = tenantFilter(req);

@@ -23,3 +23,10 @@ test('parking actions retain distinct permissions', () => {
   assert.equal(can(manager, 'parking:release'), true);
   assert.equal(can(manager, 'parking:configure'), true);
 });
+
+test('dealership manager can price and publish a sale-ready vehicle without gaining user administration', () => {
+  const manager = { role: 'Technician & Service Advisor', operationalProfile: 'Dealership Manager' };
+  assert.equal(can(manager, 'sales'), true);
+  assert.equal(can(manager, 'acquisitions'), true);
+  assert.equal(can(manager, 'users:update'), false);
+});

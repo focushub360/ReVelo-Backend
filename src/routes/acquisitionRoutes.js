@@ -7,6 +7,8 @@ import { Vehicle } from '../models/vehicle.js';
 import { Document } from '../models/document.js';
 import { Inspection } from '../models/inspection.js';
 import { ParkingSlot } from '../models/parkingSlot.js';
+import { WorkOrder } from '../models/workOrder.js';
+import { QualityCheck } from '../models/qualityCheck.js';
 import { permit } from '../middleware/permit.js';
 import { id, httpError } from '../utils/core.js';
 import { paginatedQuery } from '../utils/pagination.js';
@@ -304,6 +306,66 @@ router.post('/acquisitions/:id/handover', permit('acquisitions'), async (req, re
       }
     }
     res.json(acquisition);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/pricing-candidates', permit('sales'), async (req, res, next) => {
+  try {
+    const acquisitions = await Acquisition.find(tenantFilter(req, { status: 'Purchased' }))
+      .populate('vehicle')
+      .sort({ updatedAt: -1 });
+    const candidates = await Promise.all(acquisitions.filter((acquisition) => acquisition.vehicle).map(async (acquisition) => {
+      const [orders, quality] = await Promise.all([
+        WorkOrder.find(tenantFilter(req, { vehicle: acquisition.vehicle.id })),
+        QualityCheck.findOne(tenantFilter(req, { vehicle: acquisition.vehicle.id })).sort({ reviewedAt: -1, updatedAt: -1 }),
+      ]);
+      const refurbishment = orders.reduce((total, order) => {
+        total.labour += Number(order.actualLabour || 0);
+        total.parts += Number(order.actualParts || 0);
+        total.other += (order.expenses || []).reduce((sum, expense) => sum + (expense.type === 'Other' ? Number(expense.amount || 0) : 0), 0);
+        return total;
+      }, { labour: 0, parts: 0, other: 0 });
+      refurbishment.total = refurbishment.labour + refurbishment.parts + refurbishment.other;
+      const totalInvestment = Number(acquisition.agreedPrice || acquisition.proposedPrice || 0) + refurbishment.total;
+      const eligible = acquisition.vehicle.lifecycle === 'Ready for Sale' && quality?.status === 'Pass';
+      return { acquisition, vehicle: acquisition.vehicle, refurbishment, totalInvestment, qualityStatus: quality?.status || 'Not started', eligible };
+    }));
+    res.json(candidates);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/acquisitions/:id/pricing', permit('sales'), async (req, res, next) => {
+  try {
+    const pricing = z.object({
+      targetMargin: money,
+      marketAdjustment: z.coerce.number(),
+      finalListingPrice: z.coerce.number().positive(),
+      minimumNegotiablePrice: z.coerce.number().positive(),
+    }).parse(req.body);
+    if (pricing.minimumNegotiablePrice > pricing.finalListingPrice)
+      throw httpError(400, 'Minimum negotiable price cannot be higher than the final listing price');
+    const acquisition = await Acquisition.findOne(tenantFilter(req, { _id: req.params.id, status: 'Purchased' }));
+    if (!acquisition) throw httpError(404, 'Purchased acquisition not found');
+    const [vehicle, quality] = await Promise.all([
+      Vehicle.findOne(tenantFilter(req, { _id: acquisition.vehicle })),
+      QualityCheck.findOne(tenantFilter(req, { vehicle: acquisition.vehicle })).sort({ reviewedAt: -1, updatedAt: -1 }),
+    ]);
+    if (!vehicle || vehicle.lifecycle !== 'Ready for Sale' || quality?.status !== 'Pass')
+      throw httpError(400, 'Final quality must pass before a listing price can be set');
+    acquisition.pricing = { ...pricing, finalisedAt: new Date(), finalisedBy: req.user.id };
+    acquisition.history.push({ type: 'pricing', message: `Final listing price set: ${pricing.finalListingPrice}`, actor: req.user.id });
+    await acquisition.save();
+    vehicle.publicListing = {
+      ...(vehicle.publicListing?.toObject?.() || vehicle.publicListing || {}),
+      status: vehicle.publicListing?.status || 'Draft',
+      price: pricing.finalListingPrice,
+    };
+    await vehicle.save();
+    res.json({ acquisition, vehicle });
   } catch (error) {
     next(error);
   }
