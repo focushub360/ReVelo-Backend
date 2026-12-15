@@ -3,10 +3,12 @@ import { z } from 'zod';
 import { Inspection } from '../models/inspection.js';
 import { InspectionTemplate } from '../models/inspectionTemplate.js';
 import { Vehicle } from '../models/vehicle.js';
+import { VehicleIntake } from '../models/vehicleIntake.js';
 import { permit } from '../middleware/permit.js';
 import { httpError } from '../utils/core.js';
 import { paginatedQuery } from '../utils/pagination.js';
 import { tenantFilter, ownOrDealer } from '../middleware/tenant.js';
+import { getInspectionEligibility } from '../services/acquisitionEligibility.js';
 
 const router = Router();
 const findings = z.array(
@@ -55,8 +57,90 @@ router.post('/inspection-templates', permit('settings'), async (req, res, next) 
   }
 });
 router.get('/inspections', permit('inspections:view_assigned'), paginatedQuery(Inspection, (req) =>
-  req.user.role === 'Dealer Admin' ? {} : { assignedTo: req.user.id }
+  req.user.role === 'Dealer Admin' || req.user.operationalProfile === 'Dealership Manager' ? {} : { assignedTo: req.user.id }
 ));
+router.get('/inspection-review-history', permit('inspections:view_assigned'), async (req, res, next) => {
+  try {
+    if (req.user.role !== 'Dealer Admin' && req.user.operationalProfile !== 'Dealership Manager')
+      throw httpError(403, 'Only a Dealership Manager or Dealer Admin can view inspection review history');
+    const reports = await Inspection.find(tenantFilter(req, {
+      status: { $in: ['Reviewed', 'Reinspection Required'] },
+      reviewer: { $exists: true },
+    }))
+      .populate('vehicle', 'registration year make model')
+      .populate('assignedTo', 'name email')
+      .populate('reviewer', 'name')
+      .sort({ reviewedAt: -1 })
+      .limit(100)
+      .lean();
+    res.json(reports);
+  } catch (error) {
+    next(error);
+  }
+});
+router.get('/technical-inspections', permit('inspections:view_assigned'), async (req, res, next) => {
+  try {
+    const assignedFilter = req.user.role === 'Dealer Admin' ? {} : { assignedTo: req.user.id };
+    const historyView = req.query.history === 'true';
+    let reports = await Inspection.find(tenantFilter(req, {
+      ...assignedFilter,
+      kind: 'mechanical',
+      status: {
+        $in: historyView
+          ? ['Submitted', 'Reviewed', 'Reinspection Required']
+          : ['Assigned', 'In Progress'],
+      },
+    }))
+      .populate({
+        path: 'vehicle',
+        select: 'registration year make model currentLocation',
+        populate: { path: 'currentLocation', select: 'code' },
+      })
+      .populate('history.actor', 'name')
+      .sort({ createdAt: -1 })
+      .lean();
+    if (!reports.length) return res.json([]);
+    if (!historyView) {
+      const vehicleIds = [...new Set(reports.map((report) => String(report.vehicle?._id || report.vehicle)))];
+      const existingReports = await Inspection.find(tenantFilter(req, {
+        vehicle: { $in: vehicleIds },
+        kind: 'mechanical',
+      }))
+        .select('vehicle kind status createdAt reviewedAt findings')
+        .lean();
+      const reportsByVehicle = new Map();
+      existingReports.forEach((report) => {
+        const vehicleId = String(report.vehicle);
+        reportsByVehicle.set(vehicleId, [...(reportsByVehicle.get(vehicleId) || []), report]);
+      });
+      reports = reports.filter((report) => {
+        const vehicleId = String(report.vehicle?._id || report.vehicle);
+        return !getInspectionEligibility(reportsByVehicle.get(vehicleId) || []).mechanicalReviewed;
+      });
+      if (!reports.length) return res.json([]);
+    }
+    const vehicleIds = reports.map((report) => report.vehicle?._id || report.vehicle);
+    const intakes = await VehicleIntake.find(tenantFilter(req, {
+      vehicle: { $in: vehicleIds },
+      status: 'Handed to Technician',
+    }))
+      .populate('parkingSlot', 'code')
+      .select('vehicle parkingSlot advisorNotes roadTest')
+      .sort({ createdAt: -1 })
+      .lean();
+    const intakeByVehicle = new Map();
+    intakes.forEach((intake) => {
+      const vehicleId = String(intake.vehicle);
+      if (!intakeByVehicle.has(vehicleId)) intakeByVehicle.set(vehicleId, intake);
+    });
+    res.json(reports.map((report) => ({
+      report,
+      intake: intakeByVehicle.get(String(report.vehicle?._id || report.vehicle)) || null,
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
 router.post('/inspections', permit('inspections:assign'), async (req, res, next) => {
   try {
     const input = z
@@ -139,6 +223,7 @@ router.patch('/inspections/:id', permit('inspections:manage_assigned'), async (r
             notes: z.string().optional(),
           })
           .optional(),
+        recommendation: z.enum(['Suitable to Acquire', 'Manager Review Required', 'Not Suitable']).optional(),
         status: z.enum(['In Progress']).optional(),
       })
       .parse(req.body);

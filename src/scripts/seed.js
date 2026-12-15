@@ -12,6 +12,7 @@ import {
   AcquisitionOffer, InspectionTemplate, Negotiation, Appointment,
   DealerApplication,
 } from '../models/index.js';
+import { DEFAULT_DOCUMENT_REQUIREMENTS } from '../models/documentRequirement.js';
 
 dotenv.config();
 if (process.env.NODE_ENV === 'production') throw new Error('Development seed cannot run in production.');
@@ -64,8 +65,12 @@ const buyerPortal = await upsert(User, { email: 'buyer@apex.revelo.test' }, { na
 await employee(coast, 'parking@coast.revelo.test', 'Kavya Rao', 'Parking Manager');
 
 for (const dealership of [apex, coast]) {
-  for (const [name, expiry] of [['Registration Certificate', false], ['Insurance', true], ['Purchase Agreement', false]]) {
-    await upsert(DocumentRequirement, { dealership: dealership.id, category: name }, { dealership: dealership.id, name, category: name, description: `${name} required before purchase`, requiredForAcquisition: true, requiresExpiry: expiry, enabled: true });
+  for (const requirement of DEFAULT_DOCUMENT_REQUIREMENTS) {
+    await upsert(
+      DocumentRequirement,
+      { dealership: dealership.id, category: requirement.category },
+      { ...requirement, dealership: dealership.id }
+    );
   }
 }
 const seller = await upsert(Person, { dealership: apex.id, email: sellerPortal.email }, { dealership: apex.id, name: sellerPortal.name, email: sellerPortal.email, phone: '9810003003', kind: 'seller', maskedIdentity: 'PAN •••• 4821' });

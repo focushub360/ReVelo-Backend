@@ -15,8 +15,9 @@ async function waitForRequestSlot() {
 
 export function formatNominatimAddress(result) {
   const source = result.address || {};
+  const road = source.road || source.pedestrian || source.footway || source.residential || source.path || '';
   const address = {
-    street: source.road || source.pedestrian || source.footway || source.residential || source.path || '',
+    street: [source.house_number, road].filter(Boolean).join(' '),
     locality: source.neighbourhood || source.suburb || source.quarter || source.city_district || source.locality || '',
     city: source.city || source.town || source.village || source.municipality || '',
     district: source.state_district || source.county || source.district || '',
@@ -24,7 +25,10 @@ export function formatNominatimAddress(result) {
     postalCode: source.postcode || '',
     country: source.country || '',
   };
-  address.formattedAddress = result.display_name || Object.values(address).filter(Boolean).join(', ');
+  const components = Object.values(address).filter(Boolean);
+  address.formattedAddress = components.length
+    ? components.filter((value, index) => components.indexOf(value) === index).join(', ')
+    : result.display_name || '';
   return address;
 }
 

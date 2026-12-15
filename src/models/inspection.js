@@ -46,6 +46,10 @@ export const Inspection = mongoose.model(
       revision: { type: Number, default: 1 },
       revisionReason: String,
       parentReport: { type: Schema.Types.ObjectId, ref: 'Inspection' },
+      recommendation: {
+        type: String,
+        enum: ['Suitable to Acquire', 'Manager Review Required', 'Not Suitable'],
+      },
       findings: [findingSchema],
       roadTest: {
         authorised: { type: Boolean, default: false },

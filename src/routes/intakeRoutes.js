@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { Appointment, Enquiry, ParkingSlot, Vehicle, VehicleIntake, Movement, Inspection, Notification } from '../models/index.js';
+import { Appointment, Enquiry, ParkingSlot, ParkingLayout, Vehicle, VehicleIntake, Movement, Inspection, Notification } from '../models/index.js';
 import { permit } from '../middleware/permit.js';
 import { tenantFilter } from '../middleware/tenant.js';
 import { httpError } from '../utils/core.js';
@@ -52,7 +52,7 @@ const assertAdvisorAvailability = async ({ req, startsAt, endsAt }) => {
   }
 };
 
-router.get('/intake-appointments', permit('enquiries'), async (req, res, next) => {
+router.get('/intake-appointments', permit('enquiries:view'), async (req, res, next) => {
   try {
     const filter = req.user.role === 'Dealer Admin' ? {} : { assignedTo: req.user.id };
     const appointments = await Appointment.find(tenantFilter(req, { ...filter, type: 'Inspection' }))
@@ -61,11 +61,42 @@ router.get('/intake-appointments', permit('enquiries'), async (req, res, next) =
       .populate('party', 'name phone')
       .sort({ startsAt: 1 })
       .lean();
-    res.json(appointments);
+    const intakes = await VehicleIntake.find(tenantFilter(req, {
+      appointment: { $in: appointments.map((appointment) => appointment._id) },
+    })).populate('parkingSlot', 'code parkingLot').select('appointment status parkingSlot photos.category photos.originalName inspection vehicle').lean();
+    const inspectionIds = intakes.map((intake) => intake.inspection).filter(Boolean);
+    const legacyVehicleIds = intakes.filter((intake) => intake.status === 'Handed to Technician' && !intake.inspection).map((intake) => intake.vehicle);
+    const [linkedInspections, legacyInspections] = await Promise.all([
+      Inspection.find(tenantFilter(req, { _id: { $in: inspectionIds } }))
+        .populate('assignedTo', 'name email')
+        .select('status assignedTo vehicle')
+        .lean(),
+      legacyVehicleIds.length ? Inspection.find(tenantFilter(req, {
+        vehicle: { $in: legacyVehicleIds },
+        kind: 'mechanical',
+        status: { $in: ['Assigned', 'In Progress'] },
+      })).populate('assignedTo', 'name email').select('status assignedTo vehicle').sort({ createdAt: -1 }).lean() : [],
+    ]);
+    const inspectionById = new Map(linkedInspections.map((inspection) => [String(inspection._id), inspection]));
+    const inspectionByVehicle = new Map();
+    legacyInspections.forEach((inspection) => {
+      const vehicleId = String(inspection.vehicle);
+      if (!inspectionByVehicle.has(vehicleId)) inspectionByVehicle.set(vehicleId, inspection);
+    });
+    const intakesByAppointment = new Map(intakes.map((intake) => {
+      const inspection = intake.inspection
+        ? inspectionById.get(String(intake.inspection))
+        : inspectionByVehicle.get(String(intake.vehicle));
+      return [String(intake.appointment), { ...intake, inspection: inspection || null }];
+    }));
+    res.json(appointments.map((appointment) => ({
+      ...appointment,
+      intake: intakesByAppointment.get(String(appointment._id)) || null,
+    })));
   } catch (error) { next(error); }
 });
 
-router.post('/intake-location/reverse-geocode', permit('parking:move'), async (req, res, next) => {
+router.post('/intake-location/reverse-geocode', permit('intake:manage'), async (req, res, next) => {
   try {
     const coordinates = z.object({
       latitude: z.coerce.number().min(-90).max(90),
@@ -75,7 +106,7 @@ router.post('/intake-location/reverse-geocode', permit('parking:move'), async (r
   } catch (error) { next(error); }
 });
 
-router.post('/enquiries/:id/intake-appointments', permit('enquiries'), async (req, res, next) => {
+router.post('/enquiries/:id/intake-appointments', permit('intake:manage'), async (req, res, next) => {
   try {
     const input = z.object({ startsAt: z.coerce.date(), endsAt: z.coerce.date(), locationLabel: z.string().trim().min(2).max(160), notes: z.string().max(1000).optional() }).parse(req.body);
     if (input.endsAt <= input.startsAt) throw httpError(400, 'Appointment end must be after start');
@@ -86,12 +117,23 @@ router.post('/enquiries/:id/intake-appointments', permit('enquiries'), async (re
     res.status(201).json(appointment);
   } catch (error) { next(error); }
 });
-router.get('/enquiries/:id/intake-appointments', permit('enquiries'), async (req, res, next) => {
+router.get('/enquiries/:id/intake-appointments', permit('enquiries:view'), async (req, res, next) => {
   try { res.json(await Appointment.find(tenantFilter(req, { enquiry: req.params.id, type: 'Inspection' })).sort({ startsAt: -1 }).lean()); }
   catch (error) { next(error); }
 });
 
-router.post('/intake-appointments/:id/complete', permit('parking:move'), async (req, res, next) => {
+router.get('/intake-technicians', permit('intake:handoff'), async (req, res, next) => {
+  try {
+    const { User } = await import('../models/user.js');
+    const technicians = await User.find(tenantFilter(req, {
+      active: true,
+      operationalProfile: 'Senior Technician / Vehicle Inspector',
+    })).select('name email').sort({ name: 1, _id: 1 }).lean();
+    res.json(technicians);
+  } catch (error) { next(error); }
+});
+
+router.post('/intake-appointments/:id/complete', permit('intake:manage'), async (req, res, next) => {
   try {
     const input = z.object({ parkingSlot: z.string(), odometer: z.coerce.number().min(0), physicalChecks: checkInput, roadTest: z.object({ completed: z.boolean(), durationMinutes: z.coerce.number().int().min(0).max(600), startMileage: z.coerce.number().min(0), endMileage: z.coerce.number().min(0), observations: z.string().max(3000).optional() }), advisorNotes: z.string().max(5000).optional(), liveLocation: liveLocationInput.optional() }).parse(req.body);
     if (input.roadTest.endMileage < input.roadTest.startMileage) throw httpError(400, 'Road-test end mileage cannot be lower than start mileage');
@@ -113,48 +155,97 @@ router.post('/intake-appointments/:id/complete', permit('parking:move'), async (
     const intake = await VehicleIntake.create({ dealership: req.tenantId, enquiry: appointment.enquiry, appointment: appointment.id, vehicle: vehicle.id, advisor: req.user.id, parkingSlot: slot.id, odometer: input.odometer, physicalChecks: input.physicalChecks, roadTest: input.roadTest, advisorNotes: input.advisorNotes, liveLocation: input.liveLocation ? { ...input.liveLocation, capturedAt: new Date() } : undefined, status: 'Completed', history: [{ type: 'completed', message: 'Service Advisor completed physical intake and road-test record', actor: req.user.id }] });
     appointment.status = 'Completed'; await appointment.save();
     await Movement.create({ dealership: req.tenantId, vehicle: vehicle.id, to: slot.id, action: 'Physical Intake', by: req.user.id, physicalConfirmation: true });
+    await intake.populate('parkingSlot', 'code parkingLot');
     res.status(201).json(intake);
   } catch (error) { next(error); }
 });
 
-router.post('/vehicle-intakes/:id/handoff-to-technician', permit('inspections:assign'), async (req, res, next) => {
+router.post('/vehicle-intakes/:id/handoff-to-technician', permit('intake:handoff'), async (req, res, next) => {
   try {
-    const { inspectionSlot: inspectionSlotId } = z.object({
+    const { inspectionSlot: inspectionSlotId, technician: technicianId } = z.object({
       inspectionSlot: z.string(),
+      technician: z.string(),
       physicalConfirmation: z.literal(true),
     }).parse(req.body);
-    const intake = await VehicleIntake.findOne(tenantFilter(req, { _id: req.params.id, status: 'Completed' }));
+    const intake = await VehicleIntake.findOne(tenantFilter(req, { _id: req.params.id, status: 'Completed' })).populate('parkingSlot', 'parkingLot');
     if (!intake) throw httpError(404, 'Completed physical intake not found');
     const existing = await Inspection.findOne(tenantFilter(req, { vehicle: intake.vehicle, kind: 'mechanical', parentReport: { $exists: true } }));
     if (existing) return res.json(existing);
     const { User } = await import('../models/user.js');
-    const technician = await User.findOne(tenantFilter(req, { active: true, operationalProfile: 'Senior Technician / Vehicle Inspector' })).sort({ createdAt: 1 });
-    if (!technician) throw httpError(400, 'Add an active Senior Technician before handoff');
+    const technician = await User.findOne(tenantFilter(req, {
+      _id: technicianId,
+      active: true,
+      operationalProfile: 'Senior Technician / Vehicle Inspector',
+    }));
+    if (!technician) throw httpError(400, 'Select an active Senior Technician in this dealership');
+    const sourceParkingSlotId = intake.parkingSlot?._id || intake.parkingSlot;
+    const parkingLots = await ParkingLayout.find(tenantFilter(req)).sort({ createdAt: 1, _id: 1 }).select('_id').lean();
+    const destinationParkingLot = parkingLots[1];
+    if (!destinationParkingLot) throw httpError(409, 'Create a second parking layout and add an available drawn plot before handoff');
     const [sourceSlot, inspectionSlot] = await Promise.all([
-      ParkingSlot.findOne(tenantFilter(req, { _id: intake.parkingSlot, activeVehicle: intake.vehicle, status: 'Occupied' })),
+      ParkingSlot.findOne(tenantFilter(req, { _id: sourceParkingSlotId, activeVehicle: intake.vehicle, status: 'Occupied' })),
       ParkingSlot.findOne(tenantFilter(req, {
         _id: inspectionSlotId,
-        type: 'inspection',
+        type: { $in: ['parking', 'inspection'] },
         enabled: true,
         status: 'Available',
-        parkingLot: { $exists: true },
+        parkingLot: destinationParkingLot._id,
         'layout.x': { $exists: true },
       })),
     ]);
     if (!sourceSlot) throw httpError(409, 'The intake parking slot is no longer occupied by this vehicle');
-    if (!inspectionSlot) throw httpError(409, 'Choose an available drawn inspection plot. A technician must release one first.');
+    if (!inspectionSlot) throw httpError(409, 'Choose an available drawn plot in the second parking layout.');
     sourceSlot.status = 'Available'; sourceSlot.activeVehicle = undefined; sourceSlot.occupiedAt = undefined;
     inspectionSlot.status = 'Occupied'; inspectionSlot.activeVehicle = intake.vehicle; inspectionSlot.occupiedAt = new Date();
     await Promise.all([sourceSlot.save(), inspectionSlot.save()]);
     await Vehicle.findOneAndUpdate(tenantFilter(req, { _id: intake.vehicle }), { currentLocation: inspectionSlot.id });
     await Movement.create({ dealership: req.tenantId, vehicle: intake.vehicle, from: sourceSlot.id, to: inspectionSlot.id, action: 'Move to technical inspection', by: req.user.id, physicalConfirmation: true });
     const inspection = await Inspection.create({ dealership: req.tenantId, vehicle: intake.vehicle, kind: 'mechanical', assignedTo: technician.id, assignedBy: req.user.id, status: 'Assigned', roadTest: intake.roadTest, diagnostics: { source: 'Service Advisor physical intake', notes: intake.advisorNotes }, history: [{ type: 'handoff', message: `Physical intake complete. Parking slot ${intake.parkingSlot}; road-test evidence supplied.`, actor: req.user.id }] });
-    intake.status = 'Handed to Technician'; await intake.save();
+    intake.status = 'Handed to Technician'; intake.inspection = inspection.id; await intake.save();
     await Notification.create({ dealership: req.tenantId, recipient: technician.id, event: 'technical-inspection-assigned', title: 'Vehicle ready for technical inspection', body: 'Physical intake, parking allocation, and road-test details are ready. Customer documents are not included in this handoff.', entityType: 'Inspection', entityId: String(inspection.id) });
     res.status(201).json(inspection);
   } catch (error) { next(error); }
 });
-router.post('/vehicle-intakes/:id/reject', permit('enquiries:manage'), async (req, res, next) => {
+
+router.post('/vehicle-intakes/:id/reassign-technician', permit('intake:handoff'), async (req, res, next) => {
+  try {
+    const { technician: technicianId } = z.object({ technician: z.string() }).parse(req.body);
+    const intake = await VehicleIntake.findOne(tenantFilter(req, {
+      _id: req.params.id,
+      status: 'Handed to Technician',
+    }));
+    if (!intake) throw httpError(404, 'Handed-over physical intake not found');
+    const { User } = await import('../models/user.js');
+    const [technician, inspection] = await Promise.all([
+      User.findOne(tenantFilter(req, {
+        _id: technicianId,
+        active: true,
+        operationalProfile: 'Senior Technician / Vehicle Inspector',
+      })),
+      intake.inspection
+        ? Inspection.findOne(tenantFilter(req, { _id: intake.inspection, status: 'Assigned' }))
+        : Inspection.findOne(tenantFilter(req, { vehicle: intake.vehicle, kind: 'mechanical', status: 'Assigned' })).sort({ createdAt: -1 }),
+    ]);
+    if (!technician) throw httpError(400, 'Select an active Senior Technician in this dealership');
+    if (!inspection) throw httpError(409, 'This inspection has already started or is no longer available for reassignment');
+    inspection.assignedTo = technician.id;
+    inspection.assignedBy = req.user.id;
+    inspection.assignedAt = new Date();
+    inspection.history.push({ type: 'reassigned', message: `Inspection reassigned to ${technician.name}`, actor: req.user.id });
+    await inspection.save();
+    await Notification.create({
+      dealership: req.tenantId,
+      recipient: technician.id,
+      event: 'technical-inspection-assigned',
+      title: 'Vehicle ready for technical inspection',
+      body: 'A Service Advisor assigned a vehicle to your technical inspection queue.',
+      entityType: 'Inspection',
+      entityId: String(inspection.id),
+    });
+    res.json(inspection);
+  } catch (error) { next(error); }
+});
+router.post('/vehicle-intakes/:id/reject', permit('intake:manage'), async (req, res, next) => {
   try {
     const { reason } = z.object({ reason: z.string().trim().min(3).max(2000) }).parse(req.body);
     const intake = await VehicleIntake.findOne(tenantFilter(req, { _id: req.params.id, status: 'Completed' }));
@@ -171,7 +262,7 @@ router.post('/vehicle-intakes/:id/reject', permit('enquiries:manage'), async (re
     res.json({ intake, sellerNotification });
   } catch (error) { next(error); }
 });
-router.post('/vehicle-intakes/:id/photos', permit('parking:move'), upload.array('photos', 10), async (req, res, next) => {
+router.post('/vehicle-intakes/:id/photos', permit('intake:manage'), upload.array('photos', 10), async (req, res, next) => {
   try {
     const intake = await VehicleIntake.findOne(tenantFilter(req, { _id: req.params.id, status: { $in: ['Completed', 'In Progress'] } }));
     if (!intake) throw httpError(404, 'Physical intake not found');

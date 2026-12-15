@@ -17,6 +17,18 @@ const snapshotSchema = new mongoose.Schema(
   },
   { _id: true }
 );
+const paymentProofSchema = new mongoose.Schema(
+  {
+    storageKey: { type: String, required: true },
+    originalName: String,
+    extension: String,
+    mimeType: { type: String, enum: ['application/pdf', 'image/jpeg', 'image/png'] },
+    size: Number,
+    uploadedAt: Date,
+    uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  },
+  { _id: false }
+);
 export const Acquisition = mongoose.model(
   'Acquisition',
   new mongoose.Schema(
@@ -50,6 +62,7 @@ export const Acquisition = mongoose.model(
       financeClearanceRequired: { type: Boolean, default: false },
       financeClearanceConfirmed: { type: Boolean, default: false },
       purchaseAgreementConfirmed: { type: Boolean, default: false },
+      paymentProof: paymentProofSchema,
       agreedPrice: Number,
       purchaseDate: Date,
       purchaseReference: { type: String, unique: true, sparse: true },
@@ -71,6 +84,7 @@ export const Acquisition = mongoose.model(
         {
           amount: Number,
           reference: String,
+          proof: paymentProofSchema,
           status: { type: String, default: 'Recorded' },
           at: { type: Date, default: Date.now },
           by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

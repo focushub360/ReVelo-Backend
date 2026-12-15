@@ -5,6 +5,7 @@ export const VehicleIntake = mongoose.model('VehicleIntake', new mongoose.Schema
   dealership: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealership', required: true, index: true },
   enquiry: { type: mongoose.Schema.Types.ObjectId, ref: 'Enquiry', required: true, index: true },
   appointment: { type: mongoose.Schema.Types.ObjectId, ref: 'Appointment', required: true },
+  inspection: { type: mongoose.Schema.Types.ObjectId, ref: 'Inspection' },
   vehicle: { type: mongoose.Schema.Types.ObjectId, ref: 'Vehicle', required: true, index: true },
   advisor: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   parkingSlot: { type: mongoose.Schema.Types.ObjectId, ref: 'ParkingSlot', required: true },

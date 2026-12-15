@@ -20,6 +20,7 @@ export function paginatedQuery(Model, baseFilter = {}) {
       const populatePaths = [
         'vehicle',
         'person',
+        'buyerEnquiry',
         'assignedTo',
         'activeVehicle',
         'reservationVehicle',
@@ -32,6 +33,9 @@ export function paginatedQuery(Model, baseFilter = {}) {
         .skip((page - 1) * limit)
         .limit(limit);
       if (populatePaths.length) itemsQuery.populate(populatePaths.join(' '));
+      if (Model.schema.path('buyerEnquiry')) {
+        itemsQuery.populate({ path: 'buyerEnquiry', populate: 'person' });
+      }
       const [items, total] = await Promise.all([itemsQuery.lean(), Model.countDocuments(filter)]);
       res.json({ items, page, total, pages: Math.ceil(total / limit) });
     } catch (error) {

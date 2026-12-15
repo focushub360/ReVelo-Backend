@@ -38,7 +38,7 @@ import { ROLES, OPERATIONAL_PROFILES, PARTY_TYPES } from './config/permissions.j
 import { authenticate, csrf, permit, tenantContext, tenantFilter, requireTenant } from './middleware/index.js';
 import { id, token, audit, httpError } from './utils/core.js';
 import { paginatedQuery } from './utils/pagination.js';
-import { storageProvider } from './storage/privateStorage.js';
+import { detectDocument, savePrivateImage, storageProvider } from './storage/privateStorage.js';
 import healthRoutes from './routes/healthRoutes.js';
 import dashboardRoutes from './routes/dashboardRoutes.js';
 import inspectionRoutes from './routes/inspectionRoutes.js';
@@ -52,7 +52,9 @@ import lifecycleRoutes from './routes/lifecycleRoutes.js';
 import portalRoutes from './routes/portalRoutes.js';
 import profileRoutes from './routes/profileRoutes.js';
 import publicRoutes from './routes/publicRoutes.js';
-import { sendDealerInvitation } from './services/emailService.js';
+import { sendDealerInvitation, sendSellerVerificationRequest } from './services/emailService.js';
+import { DEFAULT_DOCUMENT_REQUIREMENTS } from './models/documentRequirement.js';
+import { normalizeSellerEmail } from './services/publicSellerEnquiry.js';
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 5 } });
 app.use((req, res, next) => {
@@ -95,6 +97,29 @@ const DEFAULT_PUBLIC_FIELDS = [
 const configuredPublicFields = (config) => config?.fields?.length ? config.fields : DEFAULT_PUBLIC_FIELDS;
 const requirePlatformAdmin = (req) => {
   if (req.user?.role !== 'Super Admin') throw httpError(403, 'Only a platform administrator can manage public form locations');
+};
+const parseListingBody = (body, schema) => {
+  const normalized = { ...body };
+  if (typeof normalized.images === 'string') {
+    try {
+      normalized.images = JSON.parse(normalized.images);
+    } catch {
+      throw httpError(400, 'Listing image data must be valid JSON');
+    }
+  }
+  return schema.parse(normalized);
+};
+const saveListingImages = async (files = [], imageAlt = '') => {
+  for (const file of files) {
+    const detected = detectDocument(file.buffer);
+    if (!['image/jpeg', 'image/png'].includes(detected.mime)) {
+      throw httpError(400, 'Only JPEG and PNG listing images are allowed');
+    }
+  }
+  return Promise.all(files.map(async (file) => ({
+    ...(await savePrivateImage(file.buffer)),
+    alt: imageAlt || file.originalname.replace(/[\\/]/g, '_').slice(0, 180),
+  })));
 };
 // Public seller lead capture. An opaque location value is resolved server-side to an active dealership;
 // dealership identity is never rendered on the public page.
@@ -141,6 +166,7 @@ app.post(
       const answer = (key) => input.answers[key];
       const textAnswer = (key) => String(answer(key) ?? '').trim();
       const booleanAnswer = (key) => answer(key) === undefined || answer(key) === '' ? undefined : answer(key) === true || answer(key) === 'true';
+      const email = normalizeSellerEmail(answer('email'));
       for (const field of fields) {
         if (field.required && !textAnswer(field.key)) throw httpError(400, `${field.label} is required`);
       }
@@ -327,6 +353,7 @@ app.patch('/api/vehicles/:id/public-listing', permit('sales'), async (req, res, 
     }).parse(req.body);
     const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: req.params.id }));
     if (!vehicle) throw httpError(404, 'Vehicle not found');
+    if (input.status === 'Sold') throw httpError(409, 'Complete the sale in Sales to mark this vehicle as sold');
     if (input.status === 'Published' && vehicle.lifecycle !== 'Ready for Sale') throw httpError(400, 'Only ready-for-sale vehicles can be published');
     if (input.status === 'Published' && !input.price && !vehicle.publicListing?.price) throw httpError(400, 'A public listing price is required');
     vehicle.publicListing = { ...(vehicle.publicListing?.toObject?.() || vehicle.publicListing || {}), ...input, publishedAt: input.status === 'Published' ? new Date() : vehicle.publicListing?.publishedAt };
@@ -341,50 +368,89 @@ app.get('/api/ecommerce-admin/listings', permit('sales'), async (req, res, next)
     const filter = tenantFilter(req, {});
     if (status) filter['publicListing.status'] = status;
     const items = await Vehicle.find(filter).sort({ updatedAt: -1 }).limit(250).lean();
-    res.json({ items });
+    res.json({
+      items: items.map((vehicle) => ({
+        ...vehicle,
+        publicListing: vehicle.publicListing && {
+          ...vehicle.publicListing,
+          images: (vehicle.publicListing.images || []).map((image) => ({
+            _id: image._id,
+            url: image.storageKey
+              ? `/api/public/vehicles/${vehicle._id}/images/${image._id}`
+              : image.url,
+            alt: image.alt || '',
+          })),
+        },
+      })),
+    });
   } catch (error) { next(error); }
 });
-app.post('/api/ecommerce-admin/listings', permit('sales'), async (req, res, next) => {
+app.post('/api/ecommerce-admin/listings', permit('sales'), upload.array('uploads', 5), async (req, res, next) => {
   try {
-    const input = z.object({
+    const input = parseListingBody(req.body, z.object({
       registration: z.string().trim().min(2).max(40), make: z.string().trim().min(1).max(80), model: z.string().trim().min(1).max(80),
       variant: z.string().trim().max(120).optional(), year: z.coerce.number().int().min(1900).max(2100).optional(),
       odometer: z.coerce.number().min(0).optional(), fuelType: z.string().trim().max(40).optional(), transmission: z.string().trim().max(40).optional(),
       price: z.coerce.number().positive(), summary: z.string().trim().max(1200).optional(),
+      imageAlt: z.string().trim().max(180).optional(),
       images: z.array(z.object({ url: z.string().url(), alt: z.string().trim().max(180).optional() })).max(12).optional(),
-    }).parse(req.body);
-    const existing = await Vehicle.exists(tenantFilter(req, { registration: input.registration }));
+    }));
+    const normalizedRegistration = input.registration.toUpperCase();
+    const existing = await Vehicle.exists(tenantFilter(req, { registration: normalizedRegistration }));
     if (existing) throw httpError(409, 'A vehicle with this registration already exists in this dealership');
+    const files = req.files || [];
+    if ((input.images?.length || 0) + files.length > 12) throw httpError(400, 'A listing can have at most 12 images');
+    const uploadedImages = await saveListingImages(files, input.imageAlt);
     const vehicle = await Vehicle.create({
-      dealership: req.tenantId, vehicleCode: id('ECOM'), registration: input.registration.toUpperCase(), make: input.make, model: input.model,
+      dealership: req.tenantId, vehicleCode: id('ECOM'), registration: normalizedRegistration, make: input.make, model: input.model,
       variant: input.variant, year: input.year, odometer: input.odometer, fuelType: input.fuelType, transmission: input.transmission,
-      lifecycle: 'Ready for Sale', publicListing: { status: 'Draft', price: input.price, summary: input.summary, images: input.images || [] },
+      lifecycle: 'Ready for Sale', publicListing: { status: 'Draft', price: input.price, summary: input.summary, images: [...(input.images || []), ...uploadedImages] },
     });
     await audit(Audit, req.user.id, 'ECOMMERCE_LISTING_CREATED', 'Vehicle', vehicle.id, { status: 'Draft' }, { dealership: req.tenantId });
     res.status(201).json({ vehicle });
   } catch (error) { next(error); }
 });
-app.patch('/api/ecommerce-admin/listings/:id', permit('sales'), async (req, res, next) => {
+app.patch('/api/ecommerce-admin/listings/:id', permit('sales'), upload.array('uploads', 5), async (req, res, next) => {
   try {
-    const input = z.object({
+    const input = parseListingBody(req.body, z.object({
       registration: z.string().trim().min(2).max(40).optional(), make: z.string().trim().min(1).max(80).optional(), model: z.string().trim().min(1).max(80).optional(),
       variant: z.string().trim().max(120).optional(), year: z.coerce.number().int().min(1900).max(2100).optional(), odometer: z.coerce.number().min(0).optional(),
       fuelType: z.string().trim().max(40).optional(), transmission: z.string().trim().max(40).optional(), price: z.coerce.number().positive().optional(),
-      summary: z.string().trim().max(1200).optional(), images: z.array(z.object({ url: z.string().url(), alt: z.string().trim().max(180).optional() })).max(12).optional(),
+      summary: z.string().trim().max(1200).optional(), imageAlt: z.string().trim().max(180).optional(),
+      images: z.array(z.object({ url: z.string().url(), alt: z.string().trim().max(180).optional() })).max(12).optional(),
       status: z.enum(['Draft', 'Published', 'Paused', 'Reserved', 'Sold', 'Withdrawn']).optional(),
-    }).parse(req.body);
+    }));
     const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: req.params.id }));
     if (!vehicle) throw httpError(404, 'Listing not found');
+    if (input.status === 'Sold') throw httpError(409, 'Complete the sale in Sales to mark this vehicle as sold');
+    if (input.registration !== undefined) {
+      const normalizedRegistration = input.registration.toUpperCase();
+      const duplicate = await Vehicle.exists(tenantFilter(req, {
+        registration: normalizedRegistration,
+        _id: { $ne: vehicle._id },
+      }));
+      if (duplicate) throw httpError(409, 'A vehicle with this registration already exists in this dealership');
+      input.registration = normalizedRegistration;
+    }
     if (input.status === 'Published' && vehicle.lifecycle !== 'Ready for Sale') throw httpError(400, 'Only ready-for-sale vehicles can be published');
     const nextPrice = input.price || vehicle.publicListing?.price;
     if (input.status === 'Published' && !nextPrice) throw httpError(400, 'A listing price is required before publishing');
+    const currentImages = vehicle.publicListing?.images || [];
+    const currentUploads = currentImages.filter((image) => image.storageKey);
+    const files = req.files || [];
+    const uploadedImagePrefix = `/api/public/vehicles/${vehicle.id}/images/`;
+    const requestedImages = input.images ?? currentImages.filter((image) => !image.storageKey);
+    const externalImages = requestedImages.filter((image) => !image.url.startsWith(uploadedImagePrefix));
+    if (externalImages.length + currentUploads.length + files.length > 12) throw httpError(400, 'A listing can have at most 12 images');
+    const uploadedImages = await saveListingImages(files, input.imageAlt);
     ['registration', 'make', 'model', 'variant', 'year', 'odometer', 'fuelType', 'transmission'].forEach((key) => {
       if (input[key] !== undefined) vehicle[key] = key === 'registration' ? input[key].toUpperCase() : input[key];
     });
     vehicle.publicListing = {
       ...(vehicle.publicListing?.toObject?.() || vehicle.publicListing || {}),
       ...(input.price !== undefined ? { price: input.price } : {}), ...(input.summary !== undefined ? { summary: input.summary } : {}),
-      ...(input.images !== undefined ? { images: input.images } : {}), ...(input.status !== undefined ? { status: input.status } : {}),
+      images: [...externalImages, ...currentUploads.map((image) => image.toObject()), ...uploadedImages],
+      ...(input.status !== undefined ? { status: input.status } : {}),
       ...(input.status === 'Published' ? { publishedAt: new Date() } : {}),
     };
     await vehicle.save();
@@ -836,7 +902,7 @@ const enquiryInput = z.object({
   notes: z.string().max(5000).optional(),
   photos: z.array(z.string().max(500)).max(10).optional(),
 });
-app.post('/api/enquiries', permit('enquiries'), async (q, s, n) => {
+app.post('/api/enquiries', permit('enquiries:manage'), async (q, s, n) => {
   try {
     const b = enquiryInput.parse(q.body);
     const identifiers = [
@@ -897,21 +963,204 @@ app.post('/api/enquiries', permit('enquiries'), async (q, s, n) => {
     n(e);
   }
 });
-app.get('/api/enquiries', permit('enquiries'), page(Enquiry));
-app.get('/api/enquiries/:id', permit('enquiries'), async (q, s, n) => {
+app.get('/api/enquiries', permit('enquiries:view'), async (q, s, n) => {
   try {
-    const enquiry = await Enquiry.findOne(tenantFilter(q, { _id: q.params.id })).populate('vehicle person assignedTo');
-    if (!enquiry) throw httpError(404, 'Enquiry not found');
-    const [ownership, related] = await Promise.all([
-      OwnershipPeriod.find({ vehicle: enquiry.vehicle.id }).populate('owner'),
-      Enquiry.find(tenantFilter(q, { vehicle: enquiry.vehicle.id })).populate('person assignedTo').sort({ createdAt: -1 }),
+    const input = z.object({
+      page: z.coerce.number().int().min(1).default(1),
+      limit: z.coerce.number().int().min(1).max(100).default(20),
+      search: z.string().trim().max(120).optional(),
+      from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    }).parse(q.query);
+    const parseDate = (value, endOfDay = false) => {
+      if (!value) return undefined;
+      const date = new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`);
+      if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+        throw httpError(400, 'Enter valid From and To dates');
+      }
+      return date;
+    };
+    const fromDate = parseDate(input.from);
+    const toDate = parseDate(input.to, true);
+    if (fromDate && toDate && fromDate > toDate) {
+      throw httpError(400, 'From date must be on or before the To date');
+    }
+
+    const filter = tenantFilter(q, { type: 'seller' });
+    if (fromDate || toDate) {
+      filter.receivedAt = {
+        ...(fromDate ? { $gte: fromDate } : {}),
+        ...(toDate ? { $lte: toDate } : {}),
+      };
+    }
+    if (input.search) {
+      const pattern = new RegExp(input.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const [people, vehicles] = await Promise.all([
+        Person.find(tenantFilter(q, {
+          kind: 'seller',
+          $or: ['name', 'phone', 'email', 'customerReference'].map((field) => ({ [field]: pattern })),
+        })).distinct('_id'),
+        Vehicle.find(tenantFilter(q, {
+          $or: ['registration', 'vehicleCode', 'make', 'model', 'variant'].map((field) => ({ [field]: pattern })),
+        })).distinct('_id'),
+      ]);
+      filter.$or = [
+        { enquiryCode: pattern },
+        { source: pattern },
+        { notes: pattern },
+        { person: { $in: people } },
+        { vehicle: { $in: vehicles } },
+        { 'publicSubmission.nearestLocation.city': pattern },
+      ];
+    }
+
+    const now = new Date();
+    const recentFrom = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    if (fromDate && fromDate > recentFrom) recentFrom.setTime(fromDate.getTime());
+    const newFilter = {
+      ...filter,
+      receivedAt: { ...(filter.receivedAt || {}), $gte: recentFrom },
+    };
+    const [items, total, newCount] = await Promise.all([
+      Enquiry.find(filter)
+        .sort({ receivedAt: -1, createdAt: -1, _id: -1 })
+        .skip((input.page - 1) * input.limit)
+        .limit(input.limit)
+        .populate('vehicle person assignedTo')
+        .lean(),
+      Enquiry.countDocuments(filter),
+      Enquiry.countDocuments(newFilter),
     ]);
-    s.json({ enquiry, ownership, related });
+    s.json({
+      items: items.map((item) => ({
+        ...item,
+        isNew: Boolean(item.receivedAt && new Date(item.receivedAt) >= recentFrom),
+      })),
+      page: input.page,
+      total,
+      pages: Math.ceil(total / input.limit),
+      newCount,
+    });
   } catch (e) {
     n(e);
   }
 });
-app.patch('/api/enquiries/:id', permit('enquiries'), async (q, s, n) => {
+app.post('/api/enquiries/:id/request-verification', permit('documents:request'), async (q, s, n) => {
+  try {
+    const { message } = z.object({ message: z.string().max(1000).optional() }).parse(q.body);
+    const enquiry = await Enquiry.findOne(
+      tenantFilter(q, { _id: q.params.id, type: 'seller' })
+    ).populate('vehicle person');
+    if (!enquiry) throw httpError(404, 'Seller enquiry not found');
+    if (!enquiry.person?.email) throw httpError(400, 'The seller does not have an email address');
+    if (enquiry.publicSubmission?.proofStatus !== 'Not Requested') {
+      throw httpError(409, 'A document request has already been sent or this case is closed');
+    }
+    let requirements = await DocumentRequirement.find({
+      dealership: q.tenantId,
+    }).select('category applicableFuelTypes enabled').lean();
+    if (!requirements.length) {
+      await Promise.all(
+        DEFAULT_DOCUMENT_REQUIREMENTS.map(async (requirement) => {
+          try {
+            await DocumentRequirement.updateOne(
+              { dealership: q.tenantId, category: requirement.category },
+              { $setOnInsert: { ...requirement, dealership: q.tenantId } },
+              { upsert: true }
+            );
+          } catch (error) {
+            if (error.code !== 11000) throw error;
+          }
+        })
+      );
+      requirements = await DocumentRequirement.find({
+        dealership: q.tenantId,
+      }).select('category applicableFuelTypes enabled').lean();
+    }
+    const applicableRequirements = requirements.filter((requirement) =>
+      requirement.enabled &&
+      (!requirement.applicableFuelTypes?.length || requirement.applicableFuelTypes.includes(enquiry.vehicle?.fuelType))
+    );
+    if (!applicableRequirements.length) {
+      throw httpError(
+        409,
+        requirements.length
+          ? 'No enabled document requirements apply to this vehicle. Update the dealership document requirements.'
+          : 'Unable to initialize document requirements. Please try again or contact support.'
+      );
+    }
+
+    const rawToken = token();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const previousStatus = enquiry.publicSubmission.proofStatus;
+    enquiry.publicSubmission.verificationTokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    enquiry.publicSubmission.verificationExpiresAt = expiresAt;
+    enquiry.publicSubmission.proofStatus = 'Requested';
+    enquiry.history.push({
+      type: 'verification-requested',
+      message: `Secure document request sent to ${enquiry.person.email}`,
+      actor: q.user.id,
+    });
+    await enquiry.save();
+
+    let delivery;
+    try {
+      delivery = await sendSellerVerificationRequest({
+        email: enquiry.person.email,
+        name: enquiry.person.name,
+        registration: enquiry.vehicle?.registration || 'your vehicle',
+        token: rawToken,
+        message,
+      });
+      if (delivery.status === 'not_configured' && process.env.NODE_ENV === 'production') {
+        throw httpError(503, 'Email delivery is not configured. Contact the platform administrator.');
+      }
+    } catch (error) {
+      enquiry.publicSubmission.verificationTokenHash = undefined;
+      enquiry.publicSubmission.verificationExpiresAt = undefined;
+      enquiry.publicSubmission.proofStatus = previousStatus;
+      enquiry.history.pop();
+      await enquiry.save();
+      if (error.status) throw error;
+      throw httpError(502, 'The document request email could not be sent');
+    }
+    await audit(Audit, q.user.id, 'REQUEST_SELLER_VERIFICATION', 'Enquiry', enquiry.id, {
+      expiresAt,
+      deliveryStatus: delivery.status,
+    });
+    s.status(201).json({
+      status: delivery.status,
+      expiresAt,
+      ...(delivery.verificationUrl ? { verificationUrl: delivery.verificationUrl } : {}),
+    });
+  } catch (e) {
+    n(e);
+  }
+});
+app.get('/api/enquiries/:id', permit('enquiries:view'), async (q, s, n) => {
+  try {
+    const enquiry = await Enquiry.findOne(tenantFilter(q, { _id: q.params.id })).populate('vehicle person assignedTo');
+    if (!enquiry) throw httpError(404, 'Enquiry not found');
+    const [ownership, related, documents] = await Promise.all([
+      OwnershipPeriod.find({ vehicle: enquiry.vehicle.id }).populate('owner'),
+      Enquiry.find(tenantFilter(q, { vehicle: enquiry.vehicle.id })).populate('person assignedTo').sort({ createdAt: -1 }),
+      Document.find(tenantFilter(q, { enquiry: enquiry.id }))
+        .select('category status originalName submittedAt expiryDate reviewReason')
+        .sort({ submittedAt: -1 })
+        .lean(),
+    ]);
+    s.json({
+      enquiry,
+      ownership,
+      related,
+      documents,
+      verification: { declaration: enquiry.publicSubmission?.verificationDeclaration },
+    });
+  } catch (e) {
+    n(e);
+  }
+});
+app.patch('/api/enquiries/:id', permit('enquiries:manage'), async (q, s, n) => {
   try {
     const changes = z
       .object({
@@ -950,7 +1199,7 @@ app.patch('/api/enquiries/:id', permit('enquiries'), async (q, s, n) => {
     n(e);
   }
 });
-app.post('/api/enquiries/:id/notes', permit('enquiries'), async (q, s, n) => {
+app.post('/api/enquiries/:id/notes', permit('enquiries:manage'), async (q, s, n) => {
   try {
     const { note } = z.object({ note: z.string().min(1).max(3000) }).parse(q.body);
     const enquiry = await Enquiry.findOneAndUpdate(
@@ -1163,7 +1412,7 @@ const simple = (base, Model, resource) => {
 };
 app.use('/api', dashboardRoutes);
 app.use((e, q, s, n) => {
-  const status = e.status || (['ZodError', 'CastError', 'ValidationError'].includes(e.name) ? 400 : 500);
+  const status = e.status || (e.name === 'MulterError' || ['ZodError', 'CastError', 'ValidationError'].includes(e.name) ? 400 : 500);
   console.error(JSON.stringify({ level: 'error', requestId: q.requestId, status, message: e.message }));
   s.status(status).json({
     error: {

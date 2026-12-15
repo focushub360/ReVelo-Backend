@@ -21,6 +21,50 @@ function handleSlotError(error, next) {
   }
   next(error);
 }
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+async function existingSlotCodes(req, lot, prefix) {
+  const codes = await ParkingSlot.distinct('code', {
+    ...tenantFilter(req, { parkingLot: lot.id }),
+    code: new RegExp(`^${escapeRegex(prefix)}`, 'i'),
+  });
+  return new Set(codes.map((code) => code.toUpperCase()));
+}
+export function parkingLotSuffix(index) {
+  let number = index + 1;
+  let suffix = '';
+  while (number > 0) {
+    number -= 1;
+    suffix = String.fromCharCode(65 + (number % 26)) + suffix;
+    number = Math.floor(number / 26);
+  }
+  return suffix;
+}
+async function getParkingLotSuffix(req, lot) {
+  const lots = await ParkingLayout.find(tenantFilter(req))
+    .sort({ createdAt: 1, _id: 1 })
+    .select('_id')
+    .lean();
+  const index = lots.findIndex((entry) => String(entry._id) === String(lot.id));
+  if (index < 0) throw httpError(404, 'Parking lot not found');
+  return parkingLotSuffix(index);
+}
+export function nextParkingSlotCode(prefix, suffix, usedCodes, startingNumber = 1) {
+  let number = startingNumber;
+  let code = `${prefix}${number}-${suffix}`.toUpperCase();
+  while (usedCodes.has(code)) {
+    number += 1;
+    code = `${prefix}${number}-${suffix}`.toUpperCase();
+  }
+  if (code.length > 30) throw httpError(409, 'Unable to generate a unique parking space code.');
+  usedCodes.add(code);
+  return code;
+}
+export const parkingLotCreationError = (error) =>
+  error?.code !== 11000
+    ? error
+    : error.keyPattern?.name
+      ? httpError(409, 'A parking lot with this name already exists.')
+      : httpError(503, 'Parking lot storage needs an index update. Restart the backend and try again.');
 async function findVehicle(vehicleReference, req) {
   const matches = [{ vehicleCode: vehicleReference }, { registration: vehicleReference }];
   if (mongoose.isObjectIdOrHexString(vehicleReference)) matches.unshift({ _id: vehicleReference });
@@ -161,10 +205,12 @@ async function resolveParkingLot(req, requestedId) {
   return lot;
 }
 router.get('/parking/lots', permit('parking:view'), async (req, res, next) => {
-  try { res.json(await ParkingLayout.find(tenantFilter(req)).select('name canvas publishedAt createdAt').sort({ createdAt: 1 })); } catch (error) { next(error); }
+  try { res.json(await ParkingLayout.find(tenantFilter(req)).select('name canvas publishedAt createdAt').sort({ createdAt: 1, _id: 1 })); } catch (error) { next(error); }
 });
 router.post('/parking/lots', permit('parking:configure'), async (req, res, next) => {
-  try { const body = z.object({ name: z.string().trim().min(2).max(120), canvas: canvasInput.optional() }).parse(req.body); res.status(201).json(await ParkingLayout.create({ dealership: req.tenantId, name: body.name, canvas: body.canvas || defaultLayout.canvas, roads: [] })); } catch (error) { next(error); }
+  try { const body = z.object({ name: z.string().trim().min(2).max(120), canvas: canvasInput.optional() }).parse(req.body); res.status(201).json(await ParkingLayout.create({ dealership: req.tenantId, name: body.name, canvas: body.canvas || defaultLayout.canvas, roads: [] })); } catch (error) {
+    next(parkingLotCreationError(error));
+  }
 });
 router.get('/parking/layout', permit('parking:view'), async (req, res, next) => {
   try {
@@ -181,7 +227,8 @@ router.get('/parking/layout', permit('parking:view'), async (req, res, next) => 
       await Promise.all(upgrades.map((batch) => ParkingSlot.updateMany(tenantFilter(req, { _id: { $in: batch.map((slot) => slot._id) } }), { $set: { 'layout.section': `block-${batch[0]._id}` } })));
       slots = await ParkingSlot.find(query).populate('activeVehicle reservationVehicle').lean();
     }
-    res.json({ layout, slots });
+    const codeSuffix = await getParkingLotSuffix(req, layout);
+    res.json({ layout: { ...layout.toObject(), codeSuffix }, slots });
   } catch (error) { next(error); }
 });
 router.put('/parking/layout', permit('parking:configure'), async (req, res, next) => {
@@ -208,10 +255,17 @@ router.post('/parking/layout/slots', permit('parking:configure'), async (req, re
     const layout = await resolveParkingLot(req, req.query.lotId);
     const canvas = layout.canvas;
     if (body.x + body.width > canvas.width || body.y + body.height > canvas.height) throw httpError(400, 'Plot must fit inside the current yard canvas');
+    const requestedCode = body.code.toUpperCase();
+    const codeMatch = /^(.*?)(\d+)$/.exec(requestedCode);
+    const prefix = codeMatch ? codeMatch[1] : `${requestedCode}-`;
+    const startingNumber = codeMatch ? Number(codeMatch[2]) : 1;
+    const suffix = await getParkingLotSuffix(req, layout);
+    const usedCodes = await existingSlotCodes(req, layout, prefix);
+    const code = nextParkingSlotCode(prefix, suffix, usedCodes, startingNumber);
     const slot = await ParkingSlot.create({
-      dealership: req.tenantId, parkingLot: layout.id, code: body.code.toUpperCase(), zone: 'YARD', row: 'CANVAS', number: Math.floor(Date.now() % 1000000000),
+      dealership: req.tenantId, parkingLot: layout.id, code, zone: 'YARD', row: 'CANVAS', number: Math.floor(Date.now() % 1000000000),
       type: body.type, status: 'Available', enabled: true,
-      layout: { x: body.x, y: body.y, width: body.width, height: body.height, rotation: body.rotation, label: body.label || body.code.toUpperCase() },
+      layout: { x: body.x, y: body.y, width: body.width, height: body.height, rotation: body.rotation, label: body.label || code },
     });
     res.status(201).json(slot);
   } catch (error) { handleSlotError(error, next); }
@@ -254,9 +308,10 @@ router.post('/parking/layout/slots/batch', permit('parking:configure'), async (r
   try {
     const body = z.object({ x: z.coerce.number().min(0), y: z.coerce.number().min(0), count: z.coerce.number().int().min(1).max(100), columns: z.coerce.number().int().min(1).max(20).default(1), direction: z.enum(['horizontal', 'vertical']), spacing: z.coerce.number().min(0).max(500), columnGap: z.coerce.number().min(0).max(1000).default(30), prefix: z.string().trim().max(20).default('P-'), width: z.coerce.number().min(20).max(800).default(60), height: z.coerce.number().min(20).max(800).default(110), rotation: z.coerce.number().min(-360).max(360).default(0), type: z.enum(['parking', 'inspection', 'road-test', 'workshop', 'selling', 'delivery']).default('parking') }).parse(req.body);
     const layout = await resolveParkingLot(req, req.query.lotId); const canvas = layout.canvas;
-    const existing = await ParkingSlot.find(tenantFilter(req)).select('code').lean(); const labels = new Set(existing.map((slot) => slot.code));
+    const suffix = await getParkingLotSuffix(req, layout);
+    const labels = await existingSlotCodes(req, layout, body.prefix);
     const blockId = `block-${new mongoose.Types.ObjectId().toString()}`;
-    const makeLabel = (index) => { let n = index; let candidate = `${body.prefix}${n}`.toUpperCase(); while (labels.has(candidate)) { n += 1; candidate = `${body.prefix}${n}`.toUpperCase(); } labels.add(candidate); return candidate; };
+    const makeLabel = (index) => nextParkingSlotCode(body.prefix, suffix, labels, index);
     const docs = Array.from({ length: body.columns * body.count }, (_, index) => { const column = Math.floor(index / body.count); const position = index % body.count; const x = body.x + (body.direction === 'horizontal' ? position * (body.width + body.spacing) : column * (body.width + body.columnGap)); const y = body.y + (body.direction === 'vertical' ? position * (body.height + body.spacing) : column * (body.height + body.columnGap)); if (x + body.width > canvas.width || y + body.height > canvas.height) throw httpError(400, 'Generated plots must fit inside the yard canvas'); const code = makeLabel(index + 1); return { dealership: req.tenantId, parkingLot: layout.id, code, zone: 'YARD', row: 'CANVAS', number: Math.floor((Date.now() + index) % 1000000000), type: body.type, status: 'Available', enabled: true, layout: { x, y, width: body.width, height: body.height, rotation: body.rotation, label: code, section: blockId } }; });
     res.status(201).json(await ParkingSlot.insertMany(docs));
   } catch (error) { handleSlotError(error, next); }

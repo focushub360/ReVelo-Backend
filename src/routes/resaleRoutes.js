@@ -6,6 +6,7 @@ import { Person } from '../models/person.js';
 import { Acquisition } from '../models/acquisition.js';
 import { WorkOrder } from '../models/workOrder.js';
 import { Sale } from '../models/sale.js';
+import { Appointment } from '../models/appointment.js';
 import { ParkingSlot } from '../models/parkingSlot.js';
 import { Movement } from '../models/movement.js';
 import { permit } from '../middleware/permit.js';
@@ -55,7 +56,21 @@ router.get('/buyer-enquiries', permit('sales'), async (req, res, next) => {
   try {
     const filter = tenantFilter(req, { type: 'buyer' });
     if (req.query.status) filter.status = req.query.status;
-    res.json(await Enquiry.find(filter).populate('vehicle person assignedTo').sort({ createdAt: -1 }));
+    const enquiries = await Enquiry.find(filter).populate('vehicle person assignedTo contactedBy').sort({ createdAt: -1 });
+    const appointments = enquiries.length
+      ? await Appointment.find(tenantFilter(req, { enquiry: { $in: enquiries.map((enquiry) => enquiry._id) } }))
+        .sort({ startsAt: -1 })
+        .lean()
+      : [];
+    const appointmentsByEnquiry = new Map();
+    appointments.forEach((appointment) => {
+      const key = String(appointment.enquiry);
+      appointmentsByEnquiry.set(key, [...(appointmentsByEnquiry.get(key) || []), appointment]);
+    });
+    res.json(enquiries.map((enquiry) => ({
+      ...enquiry.toObject(),
+      appointments: appointmentsByEnquiry.get(String(enquiry._id)) || [],
+    })));
   } catch (error) {
     next(error);
   }
@@ -115,6 +130,7 @@ router.patch('/buyer-enquiries/:id', permit('sales'), async (req, res, next) => 
         status: z.enum(['Open', 'Contacted', 'On Hold', 'Rejected', 'Closed']).optional(),
         offer: money.optional(),
         followUp: z.coerce.date().nullable().optional(),
+        contactNotes: z.string().trim().max(2000).optional(),
         notes: z.string().optional(),
         outcomeReason: z.string().optional(),
       })
@@ -122,13 +138,68 @@ router.patch('/buyer-enquiries/:id', permit('sales'), async (req, res, next) => 
     const enquiry = await Enquiry.findOne(tenantFilter(req, { _id: req.params.id, type: 'buyer' }));
     if (!enquiry) throw httpError(404, 'Buyer enquiry not found');
     Object.assign(enquiry, body);
+    if (body.status === 'Contacted' || body.contactNotes !== undefined) {
+      enquiry.contactedAt = new Date();
+      enquiry.contactedBy = req.user.id;
+    }
     enquiry.history.push({
-      type: 'updated',
-      message: body.outcomeReason || 'Buyer enquiry updated',
+      type: body.contactNotes !== undefined ? 'contact-recorded' : 'updated',
+      message: body.contactNotes
+        ? `Contact recorded: ${body.contactNotes}`
+        : body.outcomeReason || (body.status ? `Status changed to ${body.status}` : 'Contact details updated'),
       actor: req.user.id,
     });
     await enquiry.save();
     res.json(enquiry);
+  } catch (error) {
+    next(error);
+  }
+});
+router.post('/buyer-enquiries/:id/appointments', permit('sales'), async (req, res, next) => {
+  try {
+    const input = z.object({
+      type: z.enum(['Viewing', 'Test Drive']),
+      startsAt: z.coerce.date(),
+      endsAt: z.coerce.date(),
+      locationLabel: z.string().trim().max(160).optional(),
+      notes: z.string().trim().max(1000).optional(),
+    }).parse(req.body);
+    if (input.endsAt <= input.startsAt) throw httpError(400, 'Appointment end must be after start');
+    if (input.startsAt <= new Date()) throw httpError(400, 'Choose a future appointment time');
+    const enquiry = await Enquiry.findOne(tenantFilter(req, { _id: req.params.id, type: 'buyer' }));
+    if (!enquiry) throw httpError(404, 'Buyer enquiry not found');
+    if (['Rejected', 'Closed', 'Sold'].includes(enquiry.status)) {
+      throw httpError(409, 'This buyer enquiry is closed and cannot be booked');
+    }
+    if (!enquiry.contactedAt || !enquiry.contactNotes?.trim()) {
+      throw httpError(409, 'Record customer contact details before booking an appointment');
+    }
+    const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: enquiry.vehicle, lifecycle: 'Ready for Sale' }));
+    if (!vehicle) throw httpError(409, 'This vehicle is no longer available to book');
+    const conflict = await Appointment.findOne(tenantFilter(req, {
+      vehicle: vehicle.id,
+      status: { $in: ['Requested', 'Confirmed'] },
+      startsAt: { $lt: input.endsAt },
+      endsAt: { $gt: input.startsAt },
+    }));
+    if (conflict) throw httpError(409, 'This vehicle already has an appointment at that time');
+    const appointment = await Appointment.create({
+      ...input,
+      dealership: req.tenantId,
+      enquiry: enquiry.id,
+      vehicle: vehicle.id,
+      party: enquiry.person,
+      assignedTo: req.user.id,
+      status: 'Confirmed',
+    });
+    enquiry.status = 'Booked';
+    enquiry.history.push({
+      type: 'appointment-booked',
+      message: `${input.type} booked for ${input.startsAt.toLocaleString()}`,
+      actor: req.user.id,
+    });
+    await enquiry.save();
+    res.status(201).json({ appointment, enquiry });
   } catch (error) {
     next(error);
   }
@@ -141,6 +212,17 @@ router.post('/sales', permit('sales'), async (req, res, next) => {
       .parse(req.body);
     const vehicle = await Vehicle.findOne(tenantFilter(req, { _id: body.vehicle, lifecycle: 'Ready for Sale' }));
     if (!vehicle) throw httpError(400, 'Vehicle is not eligible inventory');
+    if (body.buyerEnquiry) {
+      const enquiry = await Enquiry.findOne(tenantFilter(req, {
+        _id: body.buyerEnquiry,
+        type: 'buyer',
+        vehicle: vehicle.id,
+      }));
+      if (!enquiry) throw httpError(400, 'Select a buyer enquiry for this vehicle');
+      if (!['Contacted', 'Booked'].includes(enquiry.status) || !enquiry.contactNotes?.trim()) {
+        throw httpError(409, 'Record customer contact before starting a sale');
+      }
+    }
     const existing = await Sale.findOne(tenantFilter(req, { vehicle: body.vehicle, status: { $nin: ['Closed', 'Cancelled'] } }));
     if (existing) throw httpError(409, 'An active sale already exists for this vehicle');
     const sale = await Sale.create({
@@ -241,6 +323,7 @@ router.post('/sales/:id/close', permit('sales'), async (req, res, next) => {
   try {
     const sale = await Sale.findOne(tenantFilter(req, { _id: req.params.id }));
     if (!sale) throw httpError(404, 'Sale not found');
+    if (['Closed', 'Cancelled'].includes(sale.status)) throw httpError(409, 'This sale is already complete or cancelled');
     const confirmed = sale.payments.filter((p) => p.confirmed).reduce((sum, p) => sum + p.amount, 0);
     if (!sale.agreedPrice || confirmed < sale.agreedPrice)
       throw httpError(400, 'Confirmed payments must cover the agreed sale price');
@@ -250,6 +333,9 @@ router.post('/sales/:id/close', permit('sales'), async (req, res, next) => {
       sale.deliveryChecklist.some((t) => !t.completed)
     )
       throw httpError(400, 'Buyer documents, transfer tasks, and delivery checklist must be complete');
+    if (!(await Vehicle.exists(tenantFilter(req, { _id: sale.vehicle })))) {
+      throw httpError(404, 'Vehicle not found for this sale');
+    }
     const acquisition = await Acquisition.findOne(tenantFilter(req, { vehicle: sale.vehicle, status: 'Purchased' }));
     const orders = await WorkOrder.find(tenantFilter(req, { vehicle: sale.vehicle }));
     const repairs = orders.reduce(
@@ -273,9 +359,27 @@ router.post('/sales/:id/close', permit('sales'), async (req, res, next) => {
     await sale.save();
     const vehicle = await Vehicle.findOneAndUpdate(
       tenantFilter(req, { _id: sale.vehicle }),
-      { lifecycle: 'Sold / Delivered' },
+      {
+        $set: {
+          lifecycle: 'Sold / Delivered',
+          'publicListing.status': 'Sold',
+        },
+      },
       { new: true }
     );
+    if (!vehicle) throw httpError(404, 'Vehicle not found for this sale');
+    if (sale.buyerEnquiry) {
+      const enquiry = await Enquiry.findOne(tenantFilter(req, { _id: sale.buyerEnquiry, type: 'buyer' }));
+      if (enquiry) {
+        enquiry.status = 'Sold';
+        enquiry.history.push({
+          type: 'sale-closed',
+          message: `Vehicle sold for ${sale.agreedPrice}`,
+          actor: req.user.id,
+        });
+        await enquiry.save();
+      }
+    }
     if (vehicle.currentLocation) {
       await ParkingSlot.findOneAndUpdate(tenantFilter(req, { _id: vehicle.currentLocation }), {
         $set: { status: 'Available' },

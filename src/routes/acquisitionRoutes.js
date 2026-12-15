@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { Acquisition } from '../models/acquisition.js';
 import { AcquisitionOffer } from '../models/acquisitionOffer.js';
@@ -13,8 +14,14 @@ import { permit } from '../middleware/permit.js';
 import { id, httpError } from '../utils/core.js';
 import { paginatedQuery } from '../utils/pagination.js';
 import { documentEligibility } from '../services/lifecycleService.js';
+import { getInspectionEligibility, purchaseInspectionBlockReason } from '../services/acquisitionEligibility.js';
+import { storageProvider } from '../storage/privateStorage.js';
 import { tenantFilter } from '../middleware/tenant.js';
 const router = Router();
+const paymentProofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+});
 const money = z.coerce.number().min(0);
 const input = z.object({
   vehicle: z.string(),
@@ -29,13 +36,13 @@ const input = z.object({
 async function eligibility(vehicle, req) {
   const [documents, inspections] = await Promise.all([
     documentEligibility(vehicle, req?.tenantId),
-    Inspection.find(tenantFilter(req, { vehicle, status: 'Reviewed' })),
+    Inspection.find(tenantFilter(req, { vehicle })).sort({ createdAt: -1 }),
   ]);
-  const criticalFaults = inspections.flatMap((i) => i.findings.filter((f) => f.result === 'Critical'));
+  const inspectionChecks = getInspectionEligibility(inspections);
   return {
     documentEligible: documents.eligible,
     missingDocuments: documents.missing,
-    criticalFaults,
+    ...inspectionChecks,
     inspections,
   };
 }
@@ -205,6 +212,54 @@ router.post('/acquisitions/:id/offers', permit('acquisitions'), async (req, res,
     next(error);
   }
 });
+router.post('/acquisitions/:id/payment-proof', permit('acquisitions'), paymentProofUpload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) throw httpError(400, 'A payment proof file is required');
+    const acquisition = await Acquisition.findOne(tenantFilter(req, { _id: req.params.id }));
+    if (!acquisition) throw httpError(404, 'Acquisition not found');
+    if (acquisition.status !== 'Offer Accepted') throw httpError(409, 'Payment proof can only be uploaded for an accepted offer');
+    const stored = await storageProvider.save(req.file.buffer);
+    acquisition.paymentProof = {
+      ...stored,
+      originalName: req.file.originalname.replace(/[\\/]/g, '_').slice(0, 180),
+      size: req.file.size,
+      uploadedAt: new Date(),
+      uploadedBy: req.user.id,
+    };
+    acquisition.history.push({
+      type: 'payment-proof',
+      message: 'Purchase payment proof uploaded',
+      actor: req.user.id,
+    });
+    await acquisition.save();
+    res.status(201).json({
+      proof: {
+        storageKey: stored.storageKey,
+        originalName: acquisition.paymentProof.originalName,
+        mimeType: stored.mimeType,
+        size: req.file.size,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+router.get('/acquisitions/:id/payment-proof', permit('acquisitions'), async (req, res, next) => {
+  try {
+    const acquisition = await Acquisition.findOne(tenantFilter(req, { _id: req.params.id }));
+    if (!acquisition) throw httpError(404, 'Acquisition not found');
+    const proof = acquisition.payments.at(-1)?.proof;
+    if (!proof?.storageKey) throw httpError(404, 'Payment proof not found');
+    const file = await storageProvider.read(proof.storageKey);
+    res.set({
+      'Cache-Control': 'private, no-store',
+      'Content-Disposition': `inline; filename="${proof.storageKey}"`,
+      'X-Content-Type-Options': 'nosniff',
+    }).type(proof.mimeType).send(file);
+  } catch (error) {
+    next(error);
+  }
+});
 router.post('/acquisition-offers/:id/respond', permit('acquisitions'), async (req, res, next) => {
   try {
     const { accepted, note } = z
@@ -254,9 +309,12 @@ router.post('/acquisitions/:id/purchase', permit('acquisitions'), async (req, re
       throw httpError(409, 'Purchase already completed');
     }
     if (acquisition.status !== 'Offer Accepted') throw httpError(400, 'Seller offer acceptance is required');
+    if (!acquisition.paymentProof?.storageKey) throw httpError(400, 'Upload payment proof before completing the purchase');
     const check = await eligibility(acquisition.vehicle, req);
     if (!check.documentEligible)
       throw httpError(400, `Required documents are incomplete: ${check.missingDocuments.join(', ')}`);
+    const inspectionBlockReason = purchaseInspectionBlockReason(check);
+    if (inspectionBlockReason) throw httpError(400, inspectionBlockReason);
     if (acquisition.financeClearanceRequired) {
       const clearance = await Document.exists({
         ...tenantFilter(req), vehicle: acquisition.vehicle,
@@ -272,11 +330,14 @@ router.post('/acquisitions/:id/purchase', permit('acquisitions'), async (req, re
     acquisition.status = 'Purchased';
     acquisition.purchaseDate = new Date();
     acquisition.purchaseReference = body.idempotencyKey;
+    const proof = acquisition.paymentProof.toObject();
     acquisition.payments.push({
       amount: body.paymentAmount,
       reference: body.paymentReference,
+      proof,
       by: req.user.id,
     });
+    acquisition.paymentProof = undefined;
     acquisition.history.push({ type: 'purchase', message: 'Purchase completed', actor: req.user.id });
     await acquisition.save();
     await Vehicle.findOneAndUpdate(tenantFilter(req, { _id: acquisition.vehicle }), { lifecycle: 'Purchased Inventory' });
@@ -328,9 +389,20 @@ router.get('/pricing-candidates', permit('sales'), async (req, res, next) => {
         return total;
       }, { labour: 0, parts: 0, other: 0 });
       refurbishment.total = refurbishment.labour + refurbishment.parts + refurbishment.other;
+      const completedEstimate = orders
+        .filter((order) => order.technicianCompletion?.readyForManager && Number(order.technicianCompletion.finalValueEstimate) > 0)
+        .sort((a, b) => new Date(b.technicianCompletion.submittedAt || 0) - new Date(a.technicianCompletion.submittedAt || 0))[0];
       const totalInvestment = Number(acquisition.agreedPrice || acquisition.proposedPrice || 0) + refurbishment.total;
       const eligible = acquisition.vehicle.lifecycle === 'Ready for Sale' && quality?.status === 'Pass';
-      return { acquisition, vehicle: acquisition.vehicle, refurbishment, totalInvestment, qualityStatus: quality?.status || 'Not started', eligible };
+      return {
+        acquisition,
+        vehicle: acquisition.vehicle,
+        refurbishment,
+        totalInvestment,
+        technicianFinalValueEstimate: completedEstimate?.technicianCompletion.finalValueEstimate || null,
+        qualityStatus: quality?.status || 'Not started',
+        eligible,
+      };
     }));
     res.json(candidates);
   } catch (error) {

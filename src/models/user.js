@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { stamped } from './activity.js';
+import { OPERATIONAL_PROFILES } from '../config/permissions.js';
 export const User = mongoose.model(
   'User',
   new mongoose.Schema(
@@ -9,7 +10,7 @@ export const User = mongoose.model(
       passwordHash: { type: String, required: true },
       role: { type: String, required: true, enum: ['Super Admin', 'Dealer Admin', 'Technician & Service Advisor', 'Buyer & Seller'] },
       dealership: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealership', index: true },
-      operationalProfile: { type: String, enum: ['Service Advisor', 'Senior Technician / Vehicle Inspector', 'Parking Manager', 'Refurbishment Technician'] },
+      operationalProfile: { type: String, enum: OPERATIONAL_PROFILES },
       partyType: { type: String, enum: ['Buyer', 'Seller', 'Buyer and Seller'] },
       party: { type: mongoose.Schema.Types.ObjectId, ref: 'Person', index: true },
       phone: String, photoUrl: String, inviteTokenHash: String, inviteExpiresAt: Date,
